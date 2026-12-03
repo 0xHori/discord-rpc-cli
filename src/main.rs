@@ -115,6 +115,8 @@ fn connect_discord() -> io::Result<UnixStream> {
     let runtime =
         env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", libc_uid()));
 
+    let mut last_error = None;
+
     for index in 0..10 {
         let path = format!("{runtime}/discord-ipc-{index}");
 
@@ -125,14 +127,16 @@ fn connect_discord() -> io::Result<UnixStream> {
                 stream.set_write_timeout(Some(RPC_TIMEOUT))?;
                 return Ok(stream);
             }
-            Err(_) => continue,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    last_error = Some(error);
+                }
+            }
         }
     }
 
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "No Discord IPC socket found",
-    ))
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No Discord IPC socket found")))
 }
 
 fn libc_uid() -> u32 {
@@ -541,11 +545,99 @@ fn run(app_id: &str, seconds: u64) -> io::Result<()> {
 
             Err(error) => {
                 if is_retryable_error(error.kind()) {
-                    eprintln!("[RPC] Reconnect limit reached");
+                    eprintln!(
+                        "[RPC] Reconnect limit reached after {MAX_RECONNECT_ATTEMPTS} retries: {error}"
+                    );
                 }
                 return Err(error);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfoCommand {
+    Help,
+    Version,
+}
+
+fn info_command(args: &[String]) -> Option<InfoCommand> {
+    if args.len() != 2 {
+        return None;
+    }
+
+    match args[1].as_str() {
+        "-h" | "--help" => Some(InfoCommand::Help),
+        "-V" | "--version" => Some(InfoCommand::Version),
+        _ => None,
+    }
+}
+
+fn print_help() {
+    println!(
+        "discord-rpc-cli {version}
+
+A lightweight Discord Rich Presence client for Linux using Discord IPC.
+
+USAGE:
+    discord-rpc-cli <application-id> [seconds]
+    discord-rpc-cli rpc-test <application-id> [seconds]
+
+OPTIONS:
+    -h, --help       Print this help message
+    -V, --version    Print version information
+
+ARGUMENTS:
+    <application-id>    Discord application ID (digits only)
+    [seconds]           Activity duration in seconds (default: 60)
+
+EXAMPLES:
+    discord-rpc-cli 123456789012345678
+    discord-rpc-cli 123456789012345678 300
+    discord-rpc-cli rpc-test 123456789012345678 60
+
+NOTES:
+    Discord must be running in the current graphical user session.
+    Press Ctrl+C to clear the activity and disconnect gracefully.",
+        version = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn describe_runtime_error(error: &io::Error) -> String {
+    let details = error.to_string();
+
+    match error.kind() {
+        io::ErrorKind::NotFound => {
+            "Discord IPC socket was not found. Start Discord and try again.".to_string()
+        }
+        io::ErrorKind::PermissionDenied => {
+            format!("Permission denied while accessing Discord IPC: {details}")
+        }
+        io::ErrorKind::ConnectionRefused => {
+            format!("Discord IPC refused the connection: {details}. Restart Discord and try again.")
+        }
+        io::ErrorKind::TimedOut => {
+            "Timed out while waiting for Discord IPC. Check whether Discord is responsive."
+                .to_string()
+        }
+        io::ErrorKind::InvalidInput => details,
+        io::ErrorKind::InvalidData => {
+            format!("Discord sent an invalid IPC frame: {details}")
+        }
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::UnexpectedEof => {
+            format!("Discord IPC connection was interrupted: {details}")
+        }
+        _ if details.contains("Discord RPC error:") => {
+            format!("Discord rejected the RPC request: {details}")
+        }
+        _ if details.starts_with("Expected READY") => {
+            format!("Discord IPC handshake failed: {details}")
+        }
+        _ => details,
     }
 }
 
@@ -591,6 +683,18 @@ fn parse_args(args: &[String]) -> io::Result<(&str, u64)> {
 fn main() {
     let args: Vec<String> = env::args().collect();
 
+    match info_command(&args) {
+        Some(InfoCommand::Help) => {
+            print_help();
+            return;
+        }
+        Some(InfoCommand::Version) => {
+            println!("discord-rpc-cli {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        None => {}
+    }
+
     let (app_id, seconds) = match parse_args(&args) {
         Ok(values) => values,
         Err(error) => {
@@ -608,7 +712,7 @@ fn main() {
     }
 
     if let Err(error) = run(app_id, seconds) {
-        eprintln!("[ERROR] {error}");
+        eprintln!("[ERROR] {}", describe_runtime_error(&error));
         std::process::exit(1);
     }
 }
@@ -973,5 +1077,110 @@ mod tests {
 
         let error = read_frame(&mut peer).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn info_command_accepts_help_aliases() {
+        for flag in ["-h", "--help"] {
+            let args = vec!["discord-rpc-cli".to_string(), flag.to_string()];
+            assert_eq!(info_command(&args), Some(InfoCommand::Help));
+        }
+    }
+
+    #[test]
+    fn info_command_accepts_version_aliases() {
+        for flag in ["-V", "--version"] {
+            let args = vec!["discord-rpc-cli".to_string(), flag.to_string()];
+            assert_eq!(info_command(&args), Some(InfoCommand::Version));
+        }
+    }
+
+    #[test]
+    fn info_command_does_not_accept_extra_arguments() {
+        for flag in ["--help", "--version"] {
+            let args = vec![
+                "discord-rpc-cli".to_string(),
+                flag.to_string(),
+                "unexpected".to_string(),
+            ];
+            assert_eq!(info_command(&args), None);
+        }
+    }
+
+    #[test]
+    fn info_command_ignores_normal_rpc_invocations() {
+        let direct = vec![
+            "discord-rpc-cli".to_string(),
+            "123456789012345678".to_string(),
+        ];
+        let test_mode = vec![
+            "discord-rpc-cli".to_string(),
+            "rpc-test".to_string(),
+            "123456789012345678".to_string(),
+        ];
+
+        assert_eq!(info_command(&direct), None);
+        assert_eq!(info_command(&test_mode), None);
+    }
+
+    #[test]
+    fn runtime_error_explains_missing_discord_ipc() {
+        let error = io::Error::new(io::ErrorKind::NotFound, "No Discord IPC socket found");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("Start Discord"));
+        assert!(message.contains("IPC socket"));
+    }
+
+    #[test]
+    fn runtime_error_explains_permission_denied() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("Permission denied"));
+        assert!(message.contains("access denied"));
+    }
+
+    #[test]
+    fn runtime_error_explains_connection_refused() {
+        let error = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("Restart Discord"));
+        assert!(message.contains("connection refused"));
+    }
+
+    #[test]
+    fn runtime_error_explains_timeout() {
+        let error = io::Error::new(io::ErrorKind::TimedOut, "timed out");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("Timed out"));
+        assert!(message.contains("responsive"));
+    }
+
+    #[test]
+    fn runtime_error_preserves_rpc_rejection_details() {
+        let error = io::Error::other("Discord RPC error: invalid activity");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("Discord rejected the RPC request"));
+        assert!(message.contains("invalid activity"));
+    }
+
+    #[test]
+    fn runtime_error_identifies_handshake_failure() {
+        let error = io::Error::other("Expected READY, received: {}");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("handshake failed"));
+        assert!(message.contains("Expected READY"));
+    }
+
+    #[test]
+    fn runtime_error_identifies_interrupted_connection() {
+        let error = io::Error::new(io::ErrorKind::ConnectionReset, "connection reset");
+        let message = describe_runtime_error(&error);
+        assert!(message.contains("connection was interrupted"));
+    }
+
+    #[test]
+    fn runtime_error_preserves_invalid_argument_message() {
+        let error = io::Error::new(io::ErrorKind::InvalidInput, "Invalid duration");
+        assert_eq!(describe_runtime_error(&error), "Invalid duration");
     }
 }
