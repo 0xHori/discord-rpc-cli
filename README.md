@@ -61,6 +61,50 @@ To uninstall a Cargo-installed copy:
 cargo uninstall discord-rpc-cli
 ```
 
+## Install from a GitHub Release
+
+Download the Linux x86_64 release archive and its `.sha256` file
+from the [GitHub Releases](https://github.com/0xHori/discord-rpc-cli/releases) page.
+
+Verify the downloaded archive:
+
+```bash
+sha256sum -c discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+```
+
+Install into `~/.local/bin`:
+
+```bash
+git clone https://github.com/0xHori/discord-rpc-cli.git
+cd discord-rpc-cli
+
+bash scripts/install.sh   ~/Downloads/discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+For the managed installation scripts, clone the repository and run:
+
+```bash
+bash scripts/install.sh \
+  ~/Downloads/discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+To update an existing managed installation, explicitly use `--replace`:
+
+```bash
+bash scripts/install.sh --replace \
+  ~/Downloads/discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+To uninstall:
+
+```bash
+bash scripts/uninstall.sh
+```
+
+The installer verifies the archive checksum, Linux architecture, ELF binary,
+release metadata and executable version before installation. It does not
+require root privileges.
+
 ## Usage
 
 ```text
