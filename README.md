@@ -134,5 +134,4 @@ This repository is under active development. The CLI currently implements a mini
 
 ## License
 
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.\n
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
