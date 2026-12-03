@@ -30,6 +30,13 @@ fn send_frame(stream: &mut UnixStream, opcode: u32, payload: &[u8]) -> io::Resul
     let length = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Frame too large"))?;
 
+    if length > MAX_FRAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC frame exceeds 1 MiB",
+        ));
+    }
+
     stream.write_all(&opcode.to_le_bytes())?;
     stream.write_all(&length.to_le_bytes())?;
     stream.write_all(payload)?;
@@ -133,6 +140,17 @@ fn libc_uid() -> u32 {
         .unwrap_or(1000)
 }
 
+fn is_disconnect_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
 fn reader_loop(
     mut reader: UnixStream,
     writer: Arc<Mutex<UnixStream>>,
@@ -142,13 +160,10 @@ fn reader_loop(
         let (opcode, payload) = match read_frame(&mut reader) {
             Ok(frame) => frame,
             Err(error) => {
-                let event = match error.kind() {
-                    io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::NotConnected => ReaderEvent::Closed,
-                    _ => ReaderEvent::Error(error.to_string()),
+                let event = if is_disconnect_error(error.kind()) {
+                    ReaderEvent::Closed
+                } else {
+                    ReaderEvent::Error(error.to_string())
                 };
 
                 let _ = tx.send(event);
@@ -704,5 +719,63 @@ mod tests {
         ));
 
         handle.join().unwrap();
+    }
+    #[test]
+    fn rejects_oversized_outgoing_frame() {
+        let (mut sender, _receiver) = UnixStream::pair().unwrap();
+        let payload = vec![0u8; MAX_FRAME_SIZE as usize + 1];
+
+        let error = send_frame(&mut sender, FRAME, &payload).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("1 MiB"));
+    }
+
+    #[test]
+    fn read_frame_rejects_truncated_header() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+
+        sender.write_all(&[1, 0, 0, 0]).unwrap();
+        sender.shutdown(Shutdown::Write).unwrap();
+
+        let error = read_frame(&mut receiver).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn read_frame_rejects_truncated_payload() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+
+        sender.write_all(&FRAME.to_le_bytes()).unwrap();
+        sender.write_all(&5u32.to_le_bytes()).unwrap();
+        sender.write_all(b"ab").unwrap();
+        sender.shutdown(Shutdown::Write).unwrap();
+
+        let error = read_frame(&mut receiver).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn disconnect_error_classification_is_correct() {
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::NotConnected,
+        ] {
+            assert!(is_disconnect_error(kind), "{kind:?}");
+        }
+
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(!is_disconnect_error(kind), "{kind:?}");
+        }
     }
 }
