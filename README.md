@@ -134,4 +134,5 @@ This repository is under active development. The CLI currently implements a mini
 
 ## License
 
-No license has been declared in this repository yet. Until a license is added, do not assume that the code is available for redistribution or modification under an open-source license.
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.\n
