@@ -3,6 +3,7 @@ use std::env;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +16,9 @@ const PONG: u32 = 4;
 
 const MAX_FRAME_SIZE: u32 = 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 enum ReaderEvent {
     Frame(Value),
@@ -106,6 +110,7 @@ fn connect_discord() -> io::Result<UnixStream> {
             Ok(stream) => {
                 println!("[IPC] Connected: {path}");
                 stream.set_read_timeout(Some(RPC_TIMEOUT))?;
+                stream.set_write_timeout(Some(RPC_TIMEOUT))?;
                 return Ok(stream);
             }
             Err(_) => continue,
@@ -248,15 +253,23 @@ fn wait_for_nonce(
     }
 }
 
-fn wait_until(rx: &mpsc::Receiver<ReaderEvent>, deadline: Instant) -> io::Result<()> {
+fn wait_until(
+    rx: &mpsc::Receiver<ReaderEvent>,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
     loop {
+        if cancelled() {
+            return Ok(());
+        }
+
         let remaining = deadline.saturating_duration_since(Instant::now());
 
         if remaining.is_zero() {
             return Ok(());
         }
 
-        match rx.recv_timeout(remaining) {
+        match rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
             Ok(ReaderEvent::Frame(_)) => {}
 
             Ok(ReaderEvent::Closed) => {
@@ -270,9 +283,7 @@ fn wait_until(rx: &mpsc::Receiver<ReaderEvent>, deadline: Instant) -> io::Result
                 return Err(io::Error::other(error));
             }
 
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Ok(());
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
 
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::new(
@@ -283,7 +294,6 @@ fn wait_until(rx: &mpsc::Receiver<ReaderEvent>, deadline: Instant) -> io::Result
         }
     }
 }
-
 fn run_session(
     writer: &Arc<Mutex<UnixStream>>,
     rx: &mpsc::Receiver<ReaderEvent>,
@@ -318,7 +328,13 @@ fn run_session(
     println!("[RPC] Activity acknowledged");
     println!("[RPC] Active for {seconds} seconds");
 
-    wait_until(rx, Instant::now() + Duration::from_secs(seconds))?;
+    wait_until(rx, Instant::now() + Duration::from_secs(seconds), || {
+        INTERRUPTED.load(Ordering::SeqCst)
+    })?;
+
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        println!("[RPC] Interrupt received; clearing activity");
+    }
 
     let clear_nonce = format!("drc-clear-{}-{start}", std::process::id());
 
@@ -460,6 +476,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Err(error) = ctrlc::set_handler(|| {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }) {
+        eprintln!("[ERROR] Cannot install signal handler: {error}");
+
+        std::process::exit(1);
+    }
 
     if let Err(error) = run(app_id, seconds) {
         eprintln!("[ERROR] {error}");
@@ -633,6 +657,52 @@ mod tests {
         })))
         .unwrap();
 
-        assert!(wait_until(&rx, Instant::now() + Duration::from_millis(10)).is_ok());
+        assert!(wait_until(&rx, Instant::now() + Duration::from_millis(20), || false,).is_ok());
+    }
+
+    #[test]
+    fn active_session_exits_on_cancellation() {
+        let (_tx, rx) = mpsc::channel();
+        let start = Instant::now();
+
+        assert!(wait_until(&rx, start + Duration::from_secs(5), || true,).is_ok());
+
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ipc_frame_rejects_oversized_payload() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+
+        sender.write_all(&FRAME.to_le_bytes()).unwrap();
+        sender
+            .write_all(&(MAX_FRAME_SIZE + 1).to_le_bytes())
+            .unwrap();
+
+        let error = read_frame(&mut receiver).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn ipc_reader_handles_eof() {
+        let (peer, worker) = UnixStream::pair().unwrap();
+
+        let reader = worker.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(worker));
+        let (tx, rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            reader_loop(reader, writer, tx);
+        });
+
+        drop(peer);
+
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ReaderEvent::Closed
+        ));
+
+        handle.join().unwrap();
     }
 }
