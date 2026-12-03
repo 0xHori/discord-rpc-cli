@@ -1,9 +1,11 @@
 use serde_json::{Value, json};
 use std::env;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
@@ -11,17 +13,36 @@ const CLOSE: u32 = 2;
 const PING: u32 = 3;
 const PONG: u32 = 4;
 
+const MAX_FRAME_SIZE: u32 = 1024 * 1024;
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum ReaderEvent {
+    Frame(Value),
+    Closed,
+    Error(String),
+}
+
 fn send_frame(stream: &mut UnixStream, opcode: u32, payload: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Frame too large"))?;
+
     stream.write_all(&opcode.to_le_bytes())?;
-    stream.write_all(&(payload.len() as u32).to_le_bytes())?;
+    stream.write_all(&length.to_le_bytes())?;
     stream.write_all(payload)?;
     stream.flush()
 }
 
 fn send_json(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
     let payload = serde_json::to_vec(value).map_err(io::Error::other)?;
-
     send_frame(stream, FRAME, &payload)
+}
+
+fn send_json_shared(writer: &Arc<Mutex<UnixStream>>, value: &Value) -> io::Result<()> {
+    let mut stream = writer
+        .lock()
+        .map_err(|_| io::Error::other("IPC writer mutex poisoned"))?;
+
+    send_json(&mut stream, value)
 }
 
 fn read_frame(stream: &mut UnixStream) -> io::Result<(u32, Vec<u8>)> {
@@ -29,9 +50,10 @@ fn read_frame(stream: &mut UnixStream) -> io::Result<(u32, Vec<u8>)> {
     stream.read_exact(&mut header)?;
 
     let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
+
     let length = u32::from_le_bytes(header[4..8].try_into().unwrap());
 
-    if length > 1024 * 1024 {
+    if length > MAX_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Discord IPC frame exceeds 1 MiB",
@@ -53,7 +75,7 @@ fn read_event(stream: &mut UnixStream) -> io::Result<Value> {
                 let value: Value = serde_json::from_slice(&payload).map_err(io::Error::other)?;
 
                 if value["evt"] == "ERROR" {
-                    return Err(io::Error::other(format!("Discord RPC error: {}", value)));
+                    return Err(io::Error::other(format!("Discord RPC error: {value}")));
                 }
 
                 return Ok(value);
@@ -83,7 +105,7 @@ fn connect_discord() -> io::Result<UnixStream> {
         match UnixStream::connect(&path) {
             Ok(stream) => {
                 println!("[IPC] Connected: {path}");
-                stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+                stream.set_read_timeout(Some(RPC_TIMEOUT))?;
                 return Ok(stream);
             }
             Err(_) => continue,
@@ -97,8 +119,6 @@ fn connect_discord() -> io::Result<UnixStream> {
 }
 
 fn libc_uid() -> u32 {
-    // The XDG_RUNTIME_DIR environment variable is preferred.
-    // Fallback for standard Linux user runtime directories.
     std::process::Command::new("id")
         .arg("-u")
         .output()
@@ -106,6 +126,230 @@ fn libc_uid() -> u32 {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(1000)
+}
+
+fn reader_loop(
+    mut reader: UnixStream,
+    writer: Arc<Mutex<UnixStream>>,
+    tx: mpsc::Sender<ReaderEvent>,
+) {
+    loop {
+        let (opcode, payload) = match read_frame(&mut reader) {
+            Ok(frame) => frame,
+            Err(error) => {
+                let event = match error.kind() {
+                    io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected => ReaderEvent::Closed,
+                    _ => ReaderEvent::Error(error.to_string()),
+                };
+
+                let _ = tx.send(event);
+                break;
+            }
+        };
+
+        match opcode {
+            FRAME => {
+                let value: Value = match serde_json::from_slice(&payload) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = tx.send(ReaderEvent::Error(error.to_string()));
+                        break;
+                    }
+                };
+
+                if value["evt"] == "ERROR" {
+                    let _ = tx.send(ReaderEvent::Error(format!("Discord RPC error: {value}")));
+                    break;
+                }
+
+                if tx.send(ReaderEvent::Frame(value)).is_err() {
+                    break;
+                }
+            }
+
+            PING => {
+                let result = writer
+                    .lock()
+                    .map_err(|_| io::Error::other("IPC writer mutex poisoned"))
+                    .and_then(|mut stream| send_frame(&mut stream, PONG, &payload));
+
+                if let Err(error) = result {
+                    let _ = tx.send(ReaderEvent::Error(error.to_string()));
+                    break;
+                }
+            }
+
+            CLOSE => {
+                let _ = tx.send(ReaderEvent::Closed);
+                break;
+            }
+
+            PONG => {}
+
+            _ => {}
+        }
+    }
+}
+
+fn wait_for_nonce(
+    rx: &mpsc::Receiver<ReaderEvent>,
+    nonce: &str,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("RPC acknowledgement timed out: {nonce}"),
+            ));
+        }
+
+        match rx.recv_timeout(remaining) {
+            Ok(ReaderEvent::Frame(value)) => {
+                if value["nonce"].as_str() == Some(nonce) {
+                    println!("[RPC] ACK: {nonce}");
+                    return Ok(());
+                }
+            }
+
+            Ok(ReaderEvent::Closed) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Discord closed IPC before acknowledgement",
+                ));
+            }
+
+            Ok(ReaderEvent::Error(error)) => {
+                return Err(io::Error::other(error));
+            }
+
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("RPC acknowledgement timed out: {nonce}"),
+                ));
+            }
+
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "IPC reader stopped",
+                ));
+            }
+        }
+    }
+}
+
+fn wait_until(rx: &mpsc::Receiver<ReaderEvent>, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            return Ok(());
+        }
+
+        match rx.recv_timeout(remaining) {
+            Ok(ReaderEvent::Frame(_)) => {}
+
+            Ok(ReaderEvent::Closed) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Discord closed IPC during active session",
+                ));
+            }
+
+            Ok(ReaderEvent::Error(error)) => {
+                return Err(io::Error::other(error));
+            }
+
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Ok(());
+            }
+
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "IPC reader stopped",
+                ));
+            }
+        }
+    }
+}
+
+fn run_session(
+    writer: &Arc<Mutex<UnixStream>>,
+    rx: &mpsc::Receiver<ReaderEvent>,
+    seconds: u64,
+) -> io::Result<()> {
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+
+    let activity_nonce = format!("drc-{}-{start}", std::process::id());
+
+    let activity = json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {
+            "pid": std::process::id(),
+            "activity": {
+                "timestamps": {
+                    "start": start
+                }
+            }
+        },
+        "nonce": activity_nonce
+    });
+
+    send_json_shared(writer, &activity)?;
+
+    println!("[RPC] SET_ACTIVITY sent");
+
+    wait_for_nonce(rx, &activity_nonce, RPC_TIMEOUT)?;
+
+    println!("[RPC] Activity acknowledged");
+    println!("[RPC] Active for {seconds} seconds");
+
+    wait_until(rx, Instant::now() + Duration::from_secs(seconds))?;
+
+    let clear_nonce = format!("drc-clear-{}-{start}", std::process::id());
+
+    let clear = json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {
+            "pid": std::process::id(),
+            "activity": null
+        },
+        "nonce": clear_nonce
+    });
+
+    send_json_shared(writer, &clear)?;
+
+    println!("[RPC] CLEAR_ACTIVITY sent");
+
+    wait_for_nonce(rx, &clear_nonce, RPC_TIMEOUT)?;
+
+    println!("[RPC] Activity cleared");
+
+    {
+        let mut stream = writer
+            .lock()
+            .map_err(|_| io::Error::other("IPC writer mutex poisoned"))?;
+
+        send_frame(&mut stream, CLOSE, b"{}")?;
+    }
+
+    println!("[RPC] CLOSE sent");
+
+    Ok(())
 }
 
 fn run(app_id: &str, seconds: u64) -> io::Result<()> {
@@ -135,45 +379,32 @@ fn run(app_id: &str, seconds: u64) -> io::Result<()> {
     println!("[RPC] READY");
     println!("[RPC] Application ID: {app_id}");
 
-    let start = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs();
+    stream.set_read_timeout(None)?;
 
-    let activity = json!({
-        "cmd": "SET_ACTIVITY",
-        "args": {
-            "pid": std::process::id(),
-            "activity": {
-                "timestamps": {
-                    "start": start
-                }
-            }
-        },
-        "nonce": format!("drc-{start}")
+    let reader = stream.try_clone()?;
+    let writer = Arc::new(Mutex::new(stream));
+
+    let (tx, rx) = mpsc::channel();
+
+    let reader_writer = Arc::clone(&writer);
+
+    let reader_handle: JoinHandle<()> = thread::spawn(move || {
+        reader_loop(reader, reader_writer, tx);
     });
 
-    send_json(&mut stream, &activity)?;
+    let session_result = run_session(&writer, &rx, seconds);
 
-    println!("[RPC] SET_ACTIVITY sent");
-    println!("[RPC] Active for {seconds} seconds");
+    if let Ok(stream) = writer.lock() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
 
-    thread::sleep(Duration::from_secs(seconds));
+    let reader_result = reader_handle.join();
 
-    let clear = json!({
-        "cmd": "SET_ACTIVITY",
-        "args": {
-            "pid": std::process::id(),
-            "activity": null
-        },
-        "nonce": format!("drc-clear-{start}")
-    });
+    session_result?;
 
-    send_json(&mut stream, &clear)?;
-
-    println!("[RPC] CLEAR_ACTIVITY sent");
-
-    let _ = send_frame(&mut stream, CLOSE, b"{}");
+    if reader_result.is_err() {
+        return Err(io::Error::other("IPC reader thread panicked"));
+    }
 
     println!("[RPC] Disconnected");
 
@@ -182,6 +413,7 @@ fn run(app_id: &str, seconds: u64) -> io::Result<()> {
 
 fn parse_args(args: &[String]) -> io::Result<(&str, u64)> {
     let rpc_test = args.get(1).map(String::as_str) == Some("rpc-test");
+
     let id_index = if rpc_test { 2 } else { 1 };
 
     if args.len() < id_index + 1 || args.len() > id_index + 2 {
@@ -247,7 +479,6 @@ mod tests {
     fn parses_direct_syntax() {
         let args = arguments(&["drc", "1445160676522856458"]);
         let (id, seconds) = parse_args(&args).unwrap();
-
         assert_eq!(id, "1445160676522856458");
         assert_eq!(seconds, 60);
     }
@@ -256,7 +487,6 @@ mod tests {
     fn parses_direct_custom_duration() {
         let args = arguments(&["drc", "1445160676522856458", "300"]);
         let (id, seconds) = parse_args(&args).unwrap();
-
         assert_eq!(id, "1445160676522856458");
         assert_eq!(seconds, 300);
     }
@@ -265,7 +495,6 @@ mod tests {
     fn parses_rpc_test_syntax() {
         let args = arguments(&["drc", "rpc-test", "1445160676522856458"]);
         let (id, seconds) = parse_args(&args).unwrap();
-
         assert_eq!(id, "1445160676522856458");
         assert_eq!(seconds, 60);
     }
@@ -273,9 +502,7 @@ mod tests {
     #[test]
     fn parses_rpc_test_custom_duration() {
         let args = arguments(&["drc", "rpc-test", "359510373361254400", "300"]);
-
         let (id, seconds) = parse_args(&args).unwrap();
-
         assert_eq!(id, "359510373361254400");
         assert_eq!(seconds, 300);
     }
@@ -283,28 +510,129 @@ mod tests {
     #[test]
     fn rejects_invalid_application_id() {
         let args = arguments(&["drc", "not-an-id"]);
-
         assert!(parse_args(&args).is_err());
     }
 
     #[test]
     fn rejects_zero_duration() {
         let args = arguments(&["drc", "1445160676522856458", "0"]);
-
         assert!(parse_args(&args).is_err());
     }
 
     #[test]
     fn rejects_invalid_duration() {
         let args = arguments(&["drc", "rpc-test", "1445160676522856458", "invalid"]);
-
         assert!(parse_args(&args).is_err());
     }
 
     #[test]
     fn rejects_extra_arguments() {
         let args = arguments(&["drc", "rpc-test", "1445160676522856458", "60", "extra"]);
-
         assert!(parse_args(&args).is_err());
+    }
+
+    #[test]
+    fn ipc_frame_round_trip() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        send_frame(&mut sender, FRAME, b"test").unwrap();
+
+        let (opcode, payload) = read_frame(&mut receiver).unwrap();
+
+        assert_eq!(opcode, FRAME);
+        assert_eq!(payload, b"test");
+    }
+
+    #[test]
+    fn ipc_reader_answers_ping() {
+        let (mut peer, worker) = UnixStream::pair().unwrap();
+        let reader = worker.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(worker));
+        let (tx, rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            reader_loop(reader, writer, tx);
+        });
+
+        send_frame(&mut peer, PING, b"ping").unwrap();
+
+        let (opcode, payload) = read_frame(&mut peer).unwrap();
+
+        assert_eq!(opcode, PONG);
+        assert_eq!(payload, b"ping");
+
+        send_frame(&mut peer, CLOSE, b"{}").unwrap();
+
+        assert!(matches!(rx.recv().unwrap(), ReaderEvent::Closed));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn ipc_reader_handles_close() {
+        let (mut peer, worker) = UnixStream::pair().unwrap();
+        let reader = worker.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(worker));
+        let (tx, rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            reader_loop(reader, writer, tx);
+        });
+
+        send_frame(&mut peer, CLOSE, b"{}").unwrap();
+
+        assert!(matches!(rx.recv().unwrap(), ReaderEvent::Closed));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn ipc_reader_handles_rpc_error() {
+        let (mut peer, worker) = UnixStream::pair().unwrap();
+        let reader = worker.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(worker));
+        let (tx, rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            reader_loop(reader, writer, tx);
+        });
+
+        let error = json!({
+            "evt": "ERROR",
+            "data": {"message": "test error"}
+        });
+
+        send_json(&mut peer, &error).unwrap();
+
+        match rx.recv().unwrap() {
+            ReaderEvent::Error(message) => {
+                assert!(message.contains("test error"));
+            }
+            _ => panic!("Expected RPC error event"),
+        }
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn ipc_nonce_acknowledgement() {
+        let (tx, rx) = mpsc::channel();
+
+        tx.send(ReaderEvent::Frame(json!({
+            "cmd": "SET_ACTIVITY",
+            "nonce": "test-nonce"
+        })))
+        .unwrap();
+
+        assert!(wait_for_nonce(&rx, "test-nonce", Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn active_session_ignores_unrelated_frames() {
+        let (tx, rx) = mpsc::channel();
+
+        tx.send(ReaderEvent::Frame(json!({
+            "evt": "SOME_OTHER_EVENT"
+        })))
+        .unwrap();
+
+        assert!(wait_until(&rx, Instant::now() + Duration::from_millis(10)).is_ok());
     }
 }
