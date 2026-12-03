@@ -3,7 +3,7 @@ use std::env;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,12 @@ const MAX_FRAME_SIZE: u32 = 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+const MAX_RECONNECT_ATTEMPTS: u32 = 10;
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static SESSION_NONCE: AtomicU64 = AtomicU64::new(1);
 
 enum ReaderEvent {
     Frame(Value),
@@ -149,6 +154,48 @@ fn is_disconnect_error(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotConnected
     )
+}
+
+fn is_retryable_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+fn retry_delay(retry_index: u32) -> Duration {
+    let exponent = retry_index.min(5);
+    let multiplier = 1u32 << exponent;
+
+    INITIAL_RETRY_DELAY
+        .saturating_mul(multiplier)
+        .min(MAX_RETRY_DELAY)
+}
+
+fn wait_retry_delay(delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            return true;
+        }
+
+        thread::sleep(remaining.min(POLL_INTERVAL));
+    }
 }
 
 fn reader_loop(
@@ -312,14 +359,12 @@ fn wait_until(
 fn run_session(
     writer: &Arc<Mutex<UnixStream>>,
     rx: &mpsc::Receiver<ReaderEvent>,
-    seconds: u64,
+    duration: Duration,
+    start: u64,
 ) -> io::Result<()> {
-    let start = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs();
+    let session_id = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
 
-    let activity_nonce = format!("drc-{}-{start}", std::process::id());
+    let activity_nonce = format!("drc-{}-{start}-{session_id}", std::process::id());
 
     let activity = json!({
         "cmd": "SET_ACTIVITY",
@@ -341,9 +386,9 @@ fn run_session(
     wait_for_nonce(rx, &activity_nonce, RPC_TIMEOUT)?;
 
     println!("[RPC] Activity acknowledged");
-    println!("[RPC] Active for {seconds} seconds");
+    println!("[RPC] Active for {:.1} seconds", duration.as_secs_f64());
 
-    wait_until(rx, Instant::now() + Duration::from_secs(seconds), || {
+    wait_until(rx, Instant::now() + duration, || {
         INTERRUPTED.load(Ordering::SeqCst)
     })?;
 
@@ -351,7 +396,7 @@ fn run_session(
         println!("[RPC] Interrupt received; clearing activity");
     }
 
-    let clear_nonce = format!("drc-clear-{}-{start}", std::process::id());
+    let clear_nonce = format!("drc-clear-{}-{start}-{session_id}", std::process::id());
 
     let clear = json!({
         "cmd": "SET_ACTIVITY",
@@ -370,20 +415,24 @@ fn run_session(
 
     println!("[RPC] Activity cleared");
 
-    {
-        let mut stream = writer
-            .lock()
-            .map_err(|_| io::Error::other("IPC writer mutex poisoned"))?;
-
-        send_frame(&mut stream, CLOSE, b"{}")?;
-    }
-
-    println!("[RPC] CLOSE sent");
-
     Ok(())
 }
 
-fn run(app_id: &str, seconds: u64) -> io::Result<()> {
+fn close_connection(writer: &Arc<Mutex<UnixStream>>) -> io::Result<()> {
+    let close_result = match writer.lock() {
+        Ok(mut stream) => send_frame(&mut stream, CLOSE, b"{}"),
+        Err(poisoned) => send_frame(&mut poisoned.into_inner(), CLOSE, b"{}"),
+    };
+
+    let shutdown_result = match writer.lock() {
+        Ok(stream) => stream.shutdown(Shutdown::Both),
+        Err(poisoned) => poisoned.into_inner().shutdown(Shutdown::Both),
+    };
+
+    close_result.and(shutdown_result)
+}
+
+fn run_connection(app_id: &str, duration: Duration, activity_start: u64) -> io::Result<()> {
     let mut stream = connect_discord()?;
 
     let handshake = json!({
@@ -423,15 +472,14 @@ fn run(app_id: &str, seconds: u64) -> io::Result<()> {
         reader_loop(reader, reader_writer, tx);
     });
 
-    let session_result = run_session(&writer, &rx, seconds);
+    let session_result = run_session(&writer, &rx, duration, activity_start);
 
-    if let Ok(stream) = writer.lock() {
-        let _ = stream.shutdown(Shutdown::Both);
-    }
+    let cleanup_result = close_connection(&writer);
 
     let reader_result = reader_handle.join();
 
     session_result?;
+    cleanup_result?;
 
     if reader_result.is_err() {
         return Err(io::Error::other("IPC reader thread panicked"));
@@ -440,6 +488,65 @@ fn run(app_id: &str, seconds: u64) -> io::Result<()> {
     println!("[RPC] Disconnected");
 
     Ok(())
+}
+
+fn run(app_id: &str, seconds: u64) -> io::Result<()> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Requested duration exceeds supported range",
+            )
+        })?;
+
+    let activity_start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+
+    let mut retries = 0u32;
+
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            println!("[RPC] Interrupted; stopping supervisor");
+            return Ok(());
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            println!("[RPC] Requested activity duration elapsed");
+            return Ok(());
+        }
+
+        match run_connection(app_id, remaining, activity_start) {
+            Ok(()) => return Ok(()),
+
+            Err(error) if is_retryable_error(error.kind()) && retries < MAX_RECONNECT_ATTEMPTS => {
+                let delay = retry_delay(retries);
+                retries += 1;
+
+                eprintln!("[RPC] Connection lost: {error}");
+                eprintln!(
+                    "[RPC] Reconnect attempt {retries}/{MAX_RECONNECT_ATTEMPTS} in {:.2} seconds",
+                    delay.as_secs_f64()
+                );
+
+                if !wait_retry_delay(delay) {
+                    println!("[RPC] Interrupted while disconnected; stopping reconnect attempts");
+                    return Ok(());
+                }
+            }
+
+            Err(error) => {
+                if is_retryable_error(error.kind()) {
+                    eprintln!("[RPC] Reconnect limit reached");
+                }
+                return Err(error);
+            }
+        }
+    }
 }
 
 fn parse_args(args: &[String]) -> io::Result<(&str, u64)> {
@@ -777,5 +884,94 @@ mod tests {
         ] {
             assert!(!is_disconnect_error(kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn retry_classifier_accepts_transient_errors() {
+        let kinds = [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+        ];
+
+        for kind in kinds {
+            assert!(is_retryable_error(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn retry_classifier_rejects_permanent_errors() {
+        let kinds = [
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::Other,
+        ];
+
+        for kind in kinds {
+            assert!(!is_retryable_error(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn retry_backoff_increases_exponentially() {
+        assert_eq!(retry_delay(0), Duration::from_millis(250));
+        assert_eq!(retry_delay(1), Duration::from_millis(500));
+        assert_eq!(retry_delay(2), Duration::from_secs(1));
+        assert_eq!(retry_delay(3), Duration::from_secs(2));
+        assert_eq!(retry_delay(4), Duration::from_secs(4));
+        assert_eq!(retry_delay(5), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn retry_backoff_never_exceeds_maximum() {
+        for attempt in 0..100 {
+            assert!(retry_delay(attempt) <= MAX_RETRY_DELAY);
+        }
+        assert_eq!(retry_delay(5), retry_delay(99));
+    }
+
+    #[test]
+    fn connection_cleanup_sends_close_and_shuts_down_socket() {
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        let writer = Arc::new(Mutex::new(stream));
+
+        close_connection(&writer).unwrap();
+
+        let (opcode, payload) = read_frame(&mut peer).unwrap();
+        assert_eq!(opcode, CLOSE);
+        assert_eq!(payload, b"{}");
+
+        let error = read_frame(&mut peer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn connection_cleanup_recovers_poisoned_writer_mutex() {
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        let writer = Arc::new(Mutex::new(stream));
+        let poison_writer = Arc::clone(&writer);
+
+        let handle = thread::spawn(move || {
+            let _guard = poison_writer.lock().unwrap();
+            panic!("intentional mutex poisoning for cleanup regression test");
+        });
+        assert!(handle.join().is_err());
+
+        close_connection(&writer).unwrap();
+
+        let (opcode, payload) = read_frame(&mut peer).unwrap();
+        assert_eq!(opcode, CLOSE);
+        assert_eq!(payload, b"{}");
+
+        let error = read_frame(&mut peer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
