@@ -166,6 +166,96 @@ fn acknowledge(stream: &mut UnixStream, nonce: &str) {
 }
 
 #[test]
+fn games_run_publishes_the_catalog_game_and_clears_on_expiry() {
+    let discord = MockDiscord::new();
+    let client = discord.spawn_cli(&["games", "run", "Grand Theft Auto VI", "2"]);
+    let pid = client.0.id();
+    let mut stream = discord.receive_handshake_for("1445160676522856458");
+    send(&mut stream, &json!({"cmd": "DISPATCH", "evt": "READY"}));
+
+    let (opcode, publication) = receive(&mut stream);
+    assert_eq!(opcode, FRAME);
+    assert_eq!(publication["cmd"], "SET_ACTIVITY");
+    assert_eq!(publication["args"]["pid"], pid);
+    let activity = &publication["args"]["activity"];
+    let start = activity["timestamps"]["start"].as_u64().unwrap();
+    assert_eq!(activity, &json!({"timestamps": {"start": start}}));
+    acknowledge(&mut stream, publication["nonce"].as_str().unwrap());
+
+    let clear = receive_activity(&mut stream, pid, Value::Null);
+    acknowledge(&mut stream, &clear);
+    assert_eq!(receive(&mut stream).0, CLOSE);
+    let output = client.finish();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn games_cycle_publishes_the_next_id_before_closing_the_previous_connection() {
+    const OTHER_ID: &str = "1445160676522856458";
+    let discord = MockDiscord::new();
+    let client = discord.spawn_cli(&["games", "cycle", "--interval", "1", APP_ID, OTHER_ID]);
+    let pid = client.0.id();
+    let mut first = discord.handshake();
+    let first_nonce = receive_cycle_publication(&mut first, pid);
+    acknowledge(&mut first, &first_nonce);
+
+    let mut second = discord.receive_handshake_for(OTHER_ID);
+    send(&mut second, &json!({"cmd": "DISPATCH", "evt": "READY"}));
+    let second_nonce = receive_cycle_publication(&mut second, pid);
+    assert_ne!(first_nonce, second_nonce);
+    first.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(first.read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    );
+    first.set_nonblocking(false).unwrap();
+
+    acknowledge(&mut second, &second_nonce);
+    assert_eq!(receive(&mut first).0, CLOSE);
+    let clear = receive_activity(&mut second, pid, Value::Null);
+    acknowledge(&mut second, &clear);
+    assert_eq!(receive(&mut second).0, CLOSE);
+    let output = client.finish();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn games_cycle_clears_the_current_activity_if_the_next_id_is_rejected() {
+    const OTHER_ID: &str = "1445160676522856458";
+    let discord = MockDiscord::new();
+    let client = discord.spawn_cli(&["games", "cycle", "--interval", "1", APP_ID, OTHER_ID]);
+    let pid = client.0.id();
+    let mut first = discord.handshake();
+    let first_nonce = receive_cycle_publication(&mut first, pid);
+    acknowledge(&mut first, &first_nonce);
+
+    let mut second = discord.receive_handshake_for(OTHER_ID);
+    send(&mut second, &json!({"cmd": "DISPATCH", "evt": "READY"}));
+    let rejected = receive_cycle_publication(&mut second, pid);
+    send(
+        &mut second,
+        &json!({"cmd": "SET_ACTIVITY", "evt": "ERROR", "data": {"code": 4000}, "nonce": rejected}),
+    );
+    assert_eq!(receive(&mut second).0, CLOSE);
+
+    let clear = receive_activity(&mut first, pid, Value::Null);
+    acknowledge(&mut first, &clear);
+    assert_eq!(receive(&mut first).0, CLOSE);
+
+    let output = client.finish();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(OTHER_ID));
+}
+
+fn receive_cycle_publication(stream: &mut UnixStream, pid: u32) -> String {
+    let (opcode, publication) = receive(stream);
+    assert_eq!(opcode, FRAME);
+    assert_eq!(publication["cmd"], "SET_ACTIVITY");
+    assert_eq!(publication["args"]["pid"], pid);
+    assert!(publication["args"]["activity"]["timestamps"]["start"].is_u64());
+    publication["nonce"].as_str().unwrap().to_owned()
+}
+
+#[test]
 fn doctor_probes_flatpak_after_a_native_socket_fails_to_send_ready() {
     let discord = MockDiscord::new();
     let native_path = discord.dir.join("discord-ipc-0");
