@@ -1,181 +1,300 @@
 # discord-rpc-cli
 
-A lightweight Discord Rich Presence command-line client for Linux, implemented in Rust and communicating with the Discord desktop client through its local IPC socket.
+A Linux CLI for publishing Discord Rich Presence through the desktop client's
+local IPC socket. You can run an activity in the foreground or keep a profile
+running in the background and switch profiles from another terminal.
 
-## Features
-
-- Connects to the Discord desktop client's Unix-domain IPC socket.
-- Performs the Discord RPC handshake and waits for the `READY` event.
-- Sends `SET_ACTIVITY` and waits for Discord's nonce acknowledgement.
-- Keeps the activity active for a requested duration.
-- Responds to Discord IPC `PING` frames with `PONG`.
-- Detects IPC disconnects and retries transient connection failures with bounded exponential backoff.
-- Handles `Ctrl+C` by clearing the activity and closing the IPC connection gracefully.
-- Provides `--help` and `--version`.
-
-The current implementation sets an activity start timestamp. It does not expose CLI options for a custom activity name, details, state, images, buttons, or party information.
+Rich Presence is the activity shown on your Discord profile. Discord manages
+your account's custom text status separately. The CLI uses a numeric Discord
+Application ID from the [Developer Portal](https://discord.com/developers/applications)
+and needs no bot token or client secret.
 
 ## Requirements
 
-- Linux.
-- A running Discord desktop client in the same logged-in user session.
-- Rust stable toolchain with Cargo (Rust 1.85 or newer; the project uses Rust edition 2024).
+- Linux and a Discord desktop client in the same user session.
+- Rust 1.89 or newer and Cargo to build from source.
 
-Discord must be running locally. This client connects to the Discord IPC socket; it does not connect to Discord's Gateway or use a bot token.
+The CLI searches the absolute `XDG_RUNTIME_DIR`, or `/run/user/<uid>` if it is
+unset or relative. It checks `discord-ipc-0` through `discord-ipc-9` in the
+runtime directory first, then in its `app/com.discordapp.Discord` subdirectory
+for the Flathub package.
 
-## Get a Discord Application ID
+## Install
 
-1. Open the [Discord Developer Portal](https://discord.com/developers/applications).
-2. Create an application, or select an existing application.
-3. Open its **General Information** page.
-4. Copy the **Application ID**.
-
-Use the Application ID as the first positional argument. Do not use a bot token or client secret.
-
-## Build from source
+### Build from source
 
 ```bash
 git clone https://github.com/0xHori/discord-rpc-cli.git
 cd discord-rpc-cli
-
-cargo build --release
+cargo build --release --locked
 ```
 
-The executable is created at:
+The binary is at `target/release/discord-rpc-cli`. To install it on your PATH,
+use `cargo install --path . --locked` and add Cargo's binary directory (usually
+`~/.cargo/bin`) to your PATH. To remove this copy, use
+`cargo uninstall discord-rpc-cli`.
 
-```text
-target/release/discord-rpc-cli
-```
+### Install from a GitHub Release
 
-To install it into Cargo's binary directory (normally `~/.cargo/bin`):
+Download a Linux x86_64 archive and its matching `.sha256` file from
+[GitHub Releases](https://github.com/0xHori/discord-rpc-cli/releases), with both
+files in the same directory. Run the install script from the checkout. Replace
+the example filename with the downloaded one.
 
 ```bash
-cargo install --path . --locked
+bash scripts/install.sh ~/Downloads/discord-rpc-cli-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Make sure `~/.cargo/bin` is in your `PATH`.
+The installer checks the checksum, ELF architecture, build metadata, and
+executable version. It installs to `~/.local/bin` by default. Run it with
+`--replace` to update an existing copy. Use `bash scripts/uninstall.sh` to
+remove the managed binary.
 
-To uninstall a Cargo-installed copy:
+## Run an activity
+
+Create or select an application in the Developer Portal and copy its
+**Application ID** from **General Information**. Replace the sample ID below
+with yours.
 
 ```bash
-cargo uninstall discord-rpc-cli
+discord-rpc-cli 123456789012345678 300 --details "Survival" --state "Building a base"
 ```
 
-## Install from a GitHub Release
+A foreground session lasts 60 seconds by default. Pass a positive duration in
+seconds or use `--forever` to run until interrupted. The duration includes time
+spent connecting and retrying. A timed session exits with an error if Discord
+never acknowledges publication before the duration expires. Press Ctrl+C to
+clear the activity and close the connection.
 
-Download the Linux x86_64 release archive and its `.sha256` file
-from the [GitHub Releases](https://github.com/0xHori/discord-rpc-cli/releases) page.
+`discord-rpc-cli rpc-test APP_ID [seconds] [options]` is also supported. Run
+`discord-rpc-cli --help` for images and tooltips, buttons, timestamps, party
+options, and scheduled updates. An RPC acknowledgement confirms that Discord
+accepted the request. Check your Discord profile to verify how it displays.
 
-Verify the downloaded archive:
+## Save a profile
 
 ```bash
-sha256sum -c discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+discord-rpc-cli profile create minecraft 123456789012345678
+discord-rpc-cli profile edit minecraft
+discord-rpc-cli profile run minecraft --state "Exploring"
 ```
 
-Install into `~/.local/bin`:
+The profile directory is `$XDG_CONFIG_HOME/discord-rpc-cli/profiles` when
+`XDG_CONFIG_HOME` is absolute. The fallback is
+`~/.config/discord-rpc-cli/profiles`. Each profile is a TOML file. The following example goes in
+`profiles/minecraft.toml`.
+
+```toml
+schema_version = 1
+application_id = "123456789012345678"
+duration_seconds = 120
+
+[activity]
+details = "Survival"
+state = "Building a base"
+large_image = "minecraft"
+large_text = "Minecraft"
+
+[[activity.buttons]]
+label = "Project page"
+url = "https://example.com"
+```
+
+Use a Rich Presence asset key from the selected application for
+`large_image` or `small_image`. The global settings file `config.toml` sits
+next to the `profiles/` directory. This example sets the default profile and
+shared settings.
+
+```toml
+schema_version = 1
+default_profile = "minecraft"
+
+[defaults]
+duration_seconds = 60
+
+[defaults.activity]
+state = "Playing"
+```
+
+CLI options override the profile, and profile values override global defaults.
+Use `discord-rpc-cli --profile` to run the default profile. Use
+`profile list`, `profile show NAME`, `profile edit NAME` and
+`profile delete NAME` to manage profiles. `config migrate` and
+`profile migrate NAME` upgrade older files and create a backup when they
+change a file.
+
+`profile show NAME` omits the `activity.secrets` section. Use
+`profile show NAME --show-secrets` when you explicitly need the original file.
+
+### Validate and preview a profile
 
 ```bash
-git clone https://github.com/0xHori/discord-rpc-cli.git
-cd discord-rpc-cli
-
-bash scripts/install.sh   ~/Downloads/discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+discord-rpc-cli profile validate minecraft
+discord-rpc-cli profile preview minecraft 120 --state "Exploring"
 ```
 
-For the managed installation scripts, clone the repository and run:
+Both commands accept the same duration and activity options as
+`profile run NAME`. They load the saved profile, apply defaults and CLI
+overrides, and check the result without connecting to Discord.
+
+`profile preview` prints JSON with the application ID, session duration,
+activity payload and any replacement scheduled with `--update-after`. A
+`null` duration indicates `--forever`. A `null` start timestamp stands for
+the automatic session start. Explicit timestamps are shown as configured.
+The JSON omits activity secrets from the initial and replacement payloads.
+
+### Copy a profile and change the default
 
 ```bash
-bash scripts/install.sh \
-  ~/Downloads/discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+discord-rpc-cli profile clone minecraft minecraft-build
+discord-rpc-cli profile default minecraft-build
 ```
 
-To update an existing managed installation, explicitly use `--replace`:
+`profile clone SOURCE TARGET` copies the saved TOML and refuses to overwrite an
+existing profile. The clone includes any saved activity secrets. Run
+`profile default` to print the selection or `profile default --clear` to remove
+it. Set another default or clear it before deleting the selected profile.
+
+### Remove inherited fields and set a timer
+
+Place `unset` at the top level of a profile. It removes the listed fields from
+global defaults before applying the profile's own activity values.
+
+```toml
+schema_version = 1
+application_id = "123456789012345678"
+unset = ["large_image", "large_text", "state"]
+
+[activity]
+details = "Building"
+
+[activity.timer]
+mode = "countdown"
+seconds = 300
+```
+
+Fields include `details`, `state`, `large_image`, `large_text`, `small_image`,
+`small_text`, `instance`, `buttons`, `timer`, `timestamps`, `party` and
+`secrets`. You can also remove an individual member such as `timestamps.end`,
+`party.size`, or `secrets.join`. On the command line, repeat `--unset FIELD` as
+needed, for example when running or previewing a profile.
+
+Set `[activity.timer]` in a saved profile or `[defaults.activity.timer]` in
+`config.toml` to choose elapsed time (`mode = "elapsed"`), a countdown
+(`mode = "countdown"` with positive `seconds`), or no timer (`mode = "none"`).
+The CLI forms are `--timer elapsed`, `--timer countdown SECONDS`, and
+`--timer none`. A timer mode and explicit start/end timestamps are mutually
+exclusive. Use `unset = ["timestamps"]` or `--unset timestamps` to remove
+inherited timestamps when choosing a mode.
+
+The countdown is relative to the start of the session and does not change how
+long a foreground session runs. A reconnect keeps that start time. In previews,
+`timer` describes the selected mode and a countdown's `end: null` stands for
+the timestamp that will be calculated at runtime. Profiles without a mode keep
+their existing timestamp behavior.
+
+## Leave an activity running in the background
+
+Create a second profile named `minecraft-build` with the same Application ID
+before trying the switch below.
 
 ```bash
-bash scripts/install.sh --replace \
-  ~/Downloads/discord-rpc-cli-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+discord-rpc-cli start minecraft
+discord-rpc-cli control STATUS
+discord-rpc-cli switch minecraft-build
+discord-rpc-cli control CLEAR
+discord-rpc-cli stop
 ```
 
-To uninstall:
+The worker runs until stopped. A profile's foreground duration does not apply
+to it. It retries temporary Discord connection failures with exponential
+backoff. `status` shows the worker PID and profile. `control STATUS` also
+shows the activity state.
 
-```bash
-bash scripts/uninstall.sh
-```
+| State | Meaning |
+| --- | --- |
+| `pending` | The worker is waiting to publish or confirm the current activity. |
+| `active` | Discord acknowledged the current activity on the live connection. |
+| `clear-pending` | The worker requested or queued a clear and is awaiting confirmation. |
+| `cleared` | The worker has no pending activity to publish or clear. |
 
-The installer verifies the archive checksum, Linux architecture, ELF binary,
-release metadata and executable version before installation. It does not
-require root privileges.
+Use `discord-rpc-cli status --json` for scripts. Its stdout is one JSON object
+with `running` (boolean), `pid` (integer), `profile` (string), `activity`
+(one of the states above), and `log_path` (string). When the worker is stopped,
+`running` is false and `pid`, `profile`, and `activity` are null.
+The `background status --json` alias returns the same result.
 
-## Usage
+Both forms of `status` and the `doctor` command return exit code 0 when the
+query succeeds, 1 when it fails, and 2 for invalid arguments or settings.
+A stopped worker is a successful status query. Errors are written to stderr.
 
-```text
-discord-rpc-cli <application-id> [seconds]
-discord-rpc-cli rpc-test <application-id> [seconds]
-```
+`switch NAME` switches profiles in the current worker. With the same
+Application ID, it updates the current session and retains its start time.
+With a different Application ID, it clears the previous activity and opens
+a new session. If Discord is disconnected, the worker queues the switch and
+clears the old activity on reconnect before publishing the new one.
+`switch NAME --json` and `control SWITCH NAME` both
+return a JSON object with `profile` and `state`. The state is `confirmed`
+after Discord acknowledges an update, or `queued` when publication is pending.
 
-Examples:
+`control UPDATE NAME` switches between profiles with the same Application ID
+and keeps the automatic timer. A reconnect also keeps that timer. Use
+`control START NAME` after clearing, or `restart [NAME]` to start a new
+session with a fresh timer. `control RESTART [NAME]` starts a new session in
+the same worker. With no name, either restart command uses the current profile.
+A profile's explicit start timestamp takes precedence over the automatic timer.
 
-```bash
-# Start the activity for the default duration (60 seconds)
-discord-rpc-cli YOUR_APPLICATION_ID
-
-# Start the activity for five minutes
-discord-rpc-cli YOUR_APPLICATION_ID 300
-
-# Use the explicit RPC test command form
-discord-rpc-cli rpc-test YOUR_APPLICATION_ID 60
-```
-
-The duration must be a positive integer number of seconds. The `rpc-test` form is an alternate command syntax supported by the current CLI parser.
-
-### Options
-
-```text
--h, --help      Print help
--V, --version   Print version
-```
-
-## Runtime behavior
-
-- The client searches for `discord-ipc-0` through `discord-ipc-9` inside `XDG_RUNTIME_DIR`.
-- If `XDG_RUNTIME_DIR` is not set, it falls back to `/run/user/<uid>`.
-- Transient IPC failures are retried up to the configured retry limit, using exponential backoff capped at eight seconds.
-- If the requested activity duration expires before a connection is established, the finite session ends normally.
-- Press `Ctrl+C` to request graceful activity clearing and IPC shutdown.
-- Discord must remain running and responsive for the activity to be acknowledged and maintained.
+`control CLEAR` leaves the worker running. If the clear is unconfirmed, check
+`control STATUS` and retry as needed. `stop` and `control STOP` shut down the
+worker. For a foreground process, `clear PID` requests shutdown from the
+publishing process. The worker log is at
+`${XDG_RUNTIME_DIR}/discord-rpc-cli/runtime.log` or the matching
+`/run/user/<uid>` location.
 
 ## Troubleshooting
 
-**Discord IPC socket was not found**
+Run `discord-rpc-cli doctor` to see the runtime directory and discovered
+socket paths. Add your Application ID to check the handshake without sending
+`SET_ACTIVITY`:
 
-Start the Discord desktop client in the same Linux user session, then retry. Check that `XDG_RUNTIME_DIR` points to the current user's runtime directory and that a `discord-ipc-*` socket exists there.
+```bash
+discord-rpc-cli doctor 123456789012345678
+```
 
-**Permission denied**
+Set `DISCORD_RPC_SOCKET` to an absolute path to select one socket explicitly.
+This disables automatic discovery and works with foreground sessions,
+`doctor`, and background workers started with the variable set.
+An existing worker keeps its original environment.
 
-Run the CLI as the same user that runs Discord. Do not use `sudo`; a different user context may not be able to access the desktop session's IPC socket.
-
-**Connection or acknowledgement timeout**
-
-Check that Discord is running and responsive. Restart Discord if its local IPC endpoint is stale, then run the command again.
-
-**Invalid Application ID**
-
-Use the numeric Application ID from the Discord Developer Portal. Do not use a bot token, client secret, or application name.
+- **IPC socket missing or permission denied.** Start Discord in the same user
+  session and check the runtime directory for a `discord-ipc-*` socket. Run the
+  CLI as the same user as Discord.
+- **Discord rejects the activity.** Verify the Application ID and that image
+  asset keys belong to that application. The CLI reports the numeric RPC error
+  code when Discord supplies it. The response body and message are omitted
+  because Discord can echo activity fields.
+- **The worker is running and activity is pending.** Check
+  `control STATUS` and the log path printed by `status`. Verify Discord is
+  running and responsive.
 
 ## Development checks
 
-Run the local project checks from the repository root:
+Run these commands from the repository root. The installer test uses the
+release binary produced by the build.
 
 ```bash
 cargo fmt --all -- --check
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-cargo build --release
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked
+archive="$(bash scripts/package-release.sh)"
+bash tests/test_install.sh "$archive"
 ```
 
-## Project status
-
-This repository is under active development. The CLI currently implements a minimal timestamp-based Rich Presence session over Discord IPC. Check the repository's [releases](https://github.com/0xHori/discord-rpc-cli/releases) for published release artifacts.
+The packaging script builds the Linux x86_64 GNU target and writes a release
+archive and its SHA-256 file to `dist/`. Pass an explicit output directory to
+choose a different location. CI on the release branch packages on Ubuntu
+24.04 and uploads the tested archive and checksum.
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+[MIT](LICENSE)

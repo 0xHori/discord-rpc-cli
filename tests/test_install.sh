@@ -1,51 +1,26 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+export LC_ALL=C
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER="$ROOT/scripts/install.sh"
 UNINSTALLER="$ROOT/scripts/uninstall.sh"
-BINARY="$ROOT/target/release/discord-rpc-cli"
-
-[[ -x "$BINARY" ]] || {
-    echo "[ERROR] Release binary missing; build it first"
-    exit 1
-}
+if (( $# > 2 )); then
+    printf 'Usage: %s [ARCHIVE [PREVIOUS_ARCHIVE]]\n' "$0" >&2
+    exit 2
+fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-ARCHIVE="$TMP/release.tar.gz"
+ARCHIVE="${1:-}"
+if [[ -z "$ARCHIVE" ]]; then
+    ARCHIVE="$(bash "$ROOT/scripts/package-release.sh" "$TMP")"
+fi
 CHECKSUM="$ARCHIVE.sha256"
-STAGE="$TMP/stage"
-
-mkdir -p "$STAGE"
-
-cp "$BINARY" "$STAGE/discord-rpc-cli"
-cp "$ROOT/LICENSE" "$STAGE/LICENSE"
-cp "$ROOT/README.md" "$STAGE/README.md"
-
-VERSION_OUTPUT="$("$BINARY" --version)"
-
-[[ "$VERSION_OUTPUT" =~ ^discord-rpc-cli[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)$ ]] || {
-    echo "[ERROR] Test binary version output is invalid" >&2
-    exit 1
-}
-
-VERSION="${BASH_REMATCH[1]}"
-
-cat > "$STAGE/BUILD-INFO.txt" <<INFO
-Project: discord-rpc-cli
-Version: $VERSION
-Target: x86_64-unknown-linux-gnu
-Source revision: test
-Build profile: release
-Build command: cargo build --release --locked
-Rust host: x86_64-unknown-linux-gnu
-License: MIT
-INFO
-
-tar -czf "$ARCHIVE" -C "$TMP" stage
-sha256sum "$ARCHIVE" > "$CHECKSUM"
+PREVIOUS_ARCHIVE="${2:-}"
+VERSION="$(tar -xOzf "$ARCHIVE" stage/BUILD-INFO.txt | awk '$1 == "Version:" { print $2 }')"
+VERSION_OUTPUT="discord-rpc-cli $VERSION"
 
 INSTALL_DIR="$TMP/install"
 mkdir -p "$INSTALL_DIR"
@@ -80,6 +55,16 @@ bash "$INSTALLER" --replace --install-dir "$INSTALL_DIR" "$ARCHIVE" "$CHECKSUM"
 
 echo "[OK] Explicit update"
 
+if [[ -n "$PREVIOUS_ARCHIVE" ]]; then
+    echo "========== UPGRADE FROM PREVIOUS RELEASE =========="
+    upgrade_dir="$TMP/upgrade"
+    bash "$INSTALLER" --install-dir "$upgrade_dir" "$PREVIOUS_ARCHIVE"
+    previous_version="$("$upgrade_dir/discord-rpc-cli" --version)"
+    [[ "$previous_version" != "$VERSION_OUTPUT" ]]
+    bash "$INSTALLER" --replace --install-dir "$upgrade_dir" "$ARCHIVE"
+    [[ "$("$upgrade_dir/discord-rpc-cli" --version)" == "$VERSION_OUTPUT" ]]
+fi
+
 echo
 echo "========== TEST 4: CHECKSUM REJECTION =========="
 
@@ -100,9 +85,14 @@ echo "[OK] Corrupted archive rejected"
 echo
 echo "========== TEST 5: UNINSTALL =========="
 
+export XDG_CONFIG_HOME="$TMP/config"
+"$INSTALL_DIR/discord-rpc-cli" profile create smoke 123456789012345678
+PROFILE="$XDG_CONFIG_HOME/discord-rpc-cli/profiles/smoke.toml"
+cp "$PROFILE" "$TMP/smoke.before.toml"
 bash "$UNINSTALLER" --install-dir "$INSTALL_DIR"
 
 [[ ! -e "$INSTALL_DIR/discord-rpc-cli" ]]
+cmp "$PROFILE" "$TMP/smoke.before.toml"
 
 echo "[OK] Uninstallation"
 
@@ -117,7 +107,7 @@ echo
 echo "========== TEST 7: REJECT SYMLINK =========="
 
 mkdir -p "$TMP/symlink-install"
-ln -s "$BINARY" "$TMP/symlink-install/discord-rpc-cli"
+ln -s "$PROFILE" "$TMP/symlink-install/discord-rpc-cli"
 
 if bash "$UNINSTALLER" --install-dir "$TMP/symlink-install"; then
     echo "[ERROR] Symlink removal was unexpectedly accepted"

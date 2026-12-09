@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'release/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Stable Rust and installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint
+        run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test Rust targets
+        run: cargo +stable test --locked --all-features
+      - name: Package and test the release archive
+        shell: bash
+        run: |
+          archive="$(bash scripts/package-release.sh "$RUNNER_TEMP/dist")"
+          bash tests/test_install.sh "$archive"
+      - name: Upload the tested release archive
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: discord-rpc-cli-linux-x86_64
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+
+  msrv:
+    name: Minimum supported Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check all targets on the minimum supported Rust version
+        shell: bash
+        run: |
+          minimum_rust="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          rustup toolchain install "$minimum_rust" --profile minimal
+          cargo "+$minimum_rust" check --locked --all-targets --all-features
