@@ -35,6 +35,30 @@ bash "$INSTALLER" --install-dir "$INSTALL_DIR" "$ARCHIVE" "$CHECKSUM"
 echo "[OK] Clean installation"
 
 echo
+echo "========== JSON PLAYLISTS =========="
+playlists="$TMP/playlists"
+python3 "$ROOT/scripts/game-playlists.py" split "$playlists"
+playlist="$playlists/games-0001.json"
+
+check_playlist_error() {
+    local file="$1" expected="$2" output status=0
+    # The deliberately invalid socket path marks the end of argument and file validation.
+    output="$(DISCORD_RPC_SOCKET=relative-socket timeout 5s "$INSTALL_DIR/discord-rpc-cli" \
+        games cycle --file "$file" --interval 1 2>&1)" || status=$?
+    if [[ "$status" != 2 || "$output" != *"$expected"* ]]; then
+        printf '[ERROR] Unexpected playlist result (exit %s): %s\n' "$status" "$output" >&2
+        exit 1
+    fi
+}
+
+check_playlist_error "$playlist" 'DISCORD_RPC_SOCKET must be an absolute Unix socket path'
+cat > "$TMP/bad-playlist.json" <<'JSON'
+{"schema_version":1,"games":[{"id":"123456789012345678"},{"id":"bad-id"}]}
+JSON
+check_playlist_error "$TMP/bad-playlist.json" 'entry 2: Application ID must contain only digits'
+echo "[OK] Generated playlist accepted and invalid ID rejected before IPC"
+
+echo
 echo "========== TEST 2: PROTECT EXISTING INSTALLATION =========="
 
 if bash "$INSTALLER" --install-dir "$INSTALL_DIR" "$ARCHIVE" "$CHECKSUM"; then

@@ -42,7 +42,7 @@ files in the same directory. Run the install script from the checkout. Replace
 the example filename with the downloaded one.
 
 ```bash
-bash scripts/install.sh ~/Downloads/discord-rpc-cli-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+bash scripts/install.sh ~/Downloads/discord-rpc-cli-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 The installer checks the checksum, ELF architecture, build metadata, and
@@ -71,8 +71,68 @@ clear the activity and close the connection.
 options, and scheduled updates. An RPC acknowledgement confirms that Discord
 accepted the request. Check your Discord profile to verify how it displays.
 
-## Save a profile
+## Look up a game ID
 
+The CLI includes a snapshot of Discord's detectable-applications catalog.
+Search by title or alias, then run an activity by exact title or Application ID.
+
+```bash
+discord-rpc-cli games search "minecraft"
+discord-rpc-cli games show 1445160676522856458
+discord-rpc-cli games run "Grand Theft Auto VI" 300
+```
+
+The search lists the title and ID for each match, including distinct
+applications with the same title. Exact names and aliases appear before
+prefix and substring matches. Add `--json` to return an array from
+`games search` or a single application object from `games show`.
+
+`games run` accepts a numeric Application ID, an exact title, or an exact
+alias. Title and alias matching ignore letter case, with titles taking
+priority. If several applications match, the command prints their IDs and
+asks you to choose one. The activity uses the game's Application ID and an
+elapsed timer. By default it lasts 60 seconds. Use `--forever` to keep it
+running until Ctrl+C.
+
+Use `games cycle` to publish a sequence of at least two Application IDs.
+Each entry gets 10 seconds by default after Discord acknowledges it.
+The CLI keeps the current connection open until Discord acknowledges the
+next activity, then closes the previous connection. It sends an explicit
+clear when the sequence finishes or is interrupted.
+
+```bash
+discord-rpc-cli games cycle 1445160676522856458 1402418491272986635 1410791091501928458
+```
+
+Override the duration with `--interval SECONDS`. Add `--repeat` to start
+again from the first ID after the last entry. Press Ctrl+C to end the sequence
+and clear the current activity.
+
+### Cycle through a JSON playlist
+
+Use the Python 3 script from the repository root to create smaller copies of
+the bundled catalog. Run a playlist with the CLI binary.
+
+```bash
+(
+  set -e
+  cargo build --release --locked
+  python3 scripts/game-playlists.py split "$HOME/discord-game-playlists" --size 100
+  ./target/release/discord-rpc-cli games cycle --file "$HOME/discord-game-playlists/games-0001.json" --interval 10
+)
+```
+
+`split` requires a new output directory. It preserves the catalog's order and
+copies each game's complete JSON entry. `--size` sets the maximum games per
+file (default 100, minimum 3). Each file has at least two entries. The source
+catalog stays intact. Use `--catalog PATH` to split a different snapshot.
+
+`games cycle --file` reads a version 1 JSON playlist and validates its
+Application IDs before connecting to Discord. IDs must be strings containing
+digits. The CLI uses them in file order and plays the file once by default.
+Add `--repeat` to loop until Ctrl+C.
+
+## Save a profile
 ```bash
 discord-rpc-cli profile create minecraft 123456789012345678
 discord-rpc-cli profile edit minecraft
@@ -276,6 +336,21 @@ An existing worker keeps its original environment.
 - **The worker is running and activity is pending.** Check
   `control STATUS` and the log path printed by `status`. Verify Discord is
   running and responsive.
+
+## Generate the game catalog
+
+Use Python 3 to fetch Discord's public detectable-applications list and build a
+JSON catalog for inspection.
+
+```bash
+python3 scripts/update-game-catalog.py --output discord-games.json
+```
+
+The catalog has a schema version, a generation timestamp, a source, and a
+`games` array. Each game has a string `id`, a `name`, and an `aliases` array.
+Names can repeat across distinct IDs. Use `--input PATH` to import a saved JSON
+response from the same endpoint. The endpoint may contain applications beyond
+games. The importer does not use Discord account credentials or browser logs.
 
 ## Development checks
 

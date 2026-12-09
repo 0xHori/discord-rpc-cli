@@ -16,6 +16,7 @@ mod background;
 mod config;
 mod control;
 mod discord_socket;
+mod games;
 
 use discord_socket::SocketPaths;
 
@@ -1354,6 +1355,11 @@ USAGE:
    discord-rpc-cli rpc-test <application-id> [seconds] [options]
    discord-rpc-cli clear <pid>
    discord-rpc-cli doctor [application-id]
+   discord-rpc-cli games search <query> [--json]
+   discord-rpc-cli games show <application-id> [--json]
+   discord-rpc-cli games run <name-or-id> [seconds|--forever]
+   discord-rpc-cli games cycle [--interval seconds] [--repeat] <id> <id> ...
+   discord-rpc-cli games cycle [--interval seconds] [--repeat] --file <path>
    discord-rpc-cli background start <profile>
    discord-rpc-cli background stop|status [--json]
    discord-rpc-cli start <profile>
@@ -1551,8 +1557,10 @@ fn main() {
     }
 
     let command = args.get(1).map(String::as_str);
+    let games_run = command == Some("games") && args.get(2).is_some_and(|value| value == "run");
     let background_result = match command {
         Some("doctor") => Some(doctor(&args[2..])),
+        Some("games") if !games_run => Some(games::command(&args[2..])),
         Some("background") => Some(background::command(&args[2..])),
         Some("control") => Some(control::command(&args[2..])),
         Some("switch") => Some(control::switch_command(&args[2..])),
@@ -1563,7 +1571,7 @@ fn main() {
     if let Some(result) = background_result {
         if let Err(error) = result {
             eprintln!("[ERROR] {error}");
-            let diagnostic = matches!(command, Some("doctor" | "status"))
+            let diagnostic = matches!(command, Some("doctor" | "games" | "status"))
                 || (command == Some("background")
                     && args.get(2).is_some_and(|action| action == "status"));
             let exit_code = if diagnostic && error.kind() == io::ErrorKind::InvalidInput {
@@ -1584,7 +1592,8 @@ fn main() {
         return;
     }
 
-    let parsed = match args.get(1).map(String::as_str) {
+    let parsed = match command {
+        Some("games") => games::run_options(&args[3..]),
         Some("--profile") => config::load_cli_options(&args[2..]),
         Some("config") => match config::config_command(&args[2..]) {
             Ok(()) => return,
@@ -1606,18 +1615,15 @@ fn main() {
         }
     };
 
-    if let Err(error) = ctrlc::set_handler(|| {
-        INTERRUPTED.store(true, Ordering::SeqCst);
-    }) {
-        eprintln!("[ERROR] Cannot install signal handler: {error}");
-
-        std::process::exit(1);
-    }
-
-    if let Err(error) = run(&options) {
+    if let Err(error) = install_interrupt_handler().and_then(|()| run(&options)) {
         eprintln!("[ERROR] {}", describe_runtime_error(&error));
         std::process::exit(1);
     }
+}
+
+fn install_interrupt_handler() -> io::Result<()> {
+    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst))
+        .map_err(|error| io::Error::other(format!("Cannot install signal handler: {error}")))
 }
 
 #[cfg(test)]
